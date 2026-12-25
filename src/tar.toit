@@ -15,6 +15,8 @@ TYPE-DIRECTORY        ::= '5'
 TYPE-FIFO             ::= '6'
 
 TYPE-LONG-LINK_ ::= 'L'
+// The long target of a link. The entry of the link itself follows.
+TYPE-LONG-LINK-TARGET_ ::= 'K'
 
 // Headers of the PAX format.
 TYPE-PAX_        ::= 'x'
@@ -372,7 +374,7 @@ class Reader:
         if path: long-name = path
         continue
 
-      if header.type == TYPE-PAX-GLOBAL_: continue
+      if header.type == TYPE-PAX-GLOBAL_ or header.type == TYPE-LONG-LINK-TARGET_: continue
 
       long-name = null
       block.call header content
