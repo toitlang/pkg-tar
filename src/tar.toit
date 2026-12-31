@@ -15,6 +15,12 @@ TYPE-DIRECTORY        ::= '5'
 TYPE-FIFO             ::= '6'
 
 TYPE-LONG-LINK_ ::= 'L'
+// The long target of a link. The entry of the link itself follows.
+TYPE-LONG-LINK-TARGET_ ::= 'K'
+
+// Headers of the PAX format.
+TYPE-PAX_        ::= 'x'
+TYPE-PAX-GLOBAL_ ::= 'g'
 
 HEADER-SIZE_ ::= 512
 
@@ -52,6 +58,8 @@ class Header:
   static DEVICE-MAJOR-LENGTH_ ::= 8
   static DEVICE-MINOR-OFFSET_ ::= 337
   static DEVICE-MINOR-LENGTH_ ::= 8
+  static PREFIX-OFFSET_       ::= 345
+  static PREFIX-LENGTH_       ::= 155
 
   bytes_/ByteArray
   long-name_/string?
@@ -106,7 +114,13 @@ class Header:
   /** The name of the file. */
   name -> string:
     if long-name_: return long-name_
-    return parse-string_ bytes_ NAME-OFFSET_ NAME-LENGTH_
+    result := parse-string_ bytes_ NAME-OFFSET_ NAME-LENGTH_
+    // In the POSIX format the start of a long name is in the prefix field. The
+    // GNU format has a space instead of the 0, and other data in the field.
+    if bytes_[MAGIC-OFFSET_..MAGIC-OFFSET_ + 6] == #['u', 's', 't', 'a', 'r', 0]:
+      prefix := parse-string_ bytes_ PREFIX-OFFSET_ PREFIX-LENGTH_
+      if prefix != "": return "$prefix/$result"
+    return result
 
   /** The file permissions. */
   permissions -> int:
@@ -177,6 +191,17 @@ class Header:
     bytes_[CHECKSUM-OFFSET_ + 6] = '\0'
     bytes_[CHECKSUM-OFFSET_ + 7] = ' '
 
+  has-valid-checksum_ -> bool:
+    // The checksum is computed with spaces in the checksum field.
+    sum := CHECKSUM-LENGTH_ * ' '
+    HEADER-SIZE_.repeat:
+      if not CHECKSUM-OFFSET_ <= it < CHECKSUM-OFFSET_ + CHECKSUM-LENGTH_:
+        sum += bytes_[it]
+    expected := 0
+    for i := CHECKSUM-OFFSET_; i < CHECKSUM-OFFSET_ + CHECKSUM-LENGTH_; i++:
+      if '0' <= bytes_[i] <= '7': expected = expected * 8 + bytes_[i] - '0'
+    return sum == expected
+
   static parse-octal_ bytes/ByteArray offset/int length/int -> int:
     end := offset + length
     // Find the end of the octal string (null or space terminated).
@@ -201,6 +226,8 @@ class Header:
 
   static limit-string_ str/string limit/int -> string:
     if str.size <= limit: return str
+    // Don't cut a character into pieces.
+    while limit > 0 and (str.at --raw limit) & 0xC0 == 0x80: limit--
     return str[..limit]
 
 /**
@@ -310,20 +337,22 @@ class Reader:
   Iterates over all entries in the tar archive.
 
   Calls the given $block with a $Header and a $ByteArray for each entry.
-  LongLink entries are handled transparently: the block is only called for
-    actual file entries with their full (long) name.
+  LongLink entries and PAX headers are handled transparently: the block is only
+    called for actual file entries with their full (long) name.
+
+  Throws "INVALID_TAR" if a header isn't valid.
   */
   do [block]:
     long-name/string? := null
     while true:
-      if not reader_.try-ensure-buffered HEADER-SIZE_: return
+      if not reader_.try-ensure-buffered 1: return
       header-bytes := reader_.read-bytes HEADER-SIZE_
 
       // Two consecutive zero blocks signal end of archive.
       if Header.is-zero-block_ header-bytes: return
 
       header := Header.from-bytes_ header-bytes --long-name=long-name
-      long-name = null
+      if not header.has-valid-checksum_: throw "INVALID_TAR"
 
       // Read content (padded to 512-byte boundary).
       content := ByteArray 0
@@ -340,7 +369,35 @@ class Reader:
         long-name = content[..end].to-string
         continue
 
+      if header.type == TYPE-PAX_:
+        path := pax-path_ content
+        if path: long-name = path
+        continue
+
+      if header.type == TYPE-PAX-GLOBAL_ or header.type == TYPE-LONG-LINK-TARGET_: continue
+
+      long-name = null
       block.call header content
+
+  /**
+  Finds the path in the $records of a PAX header.
+
+  Each record has the form "<length> <key>=<value>\n", where the length is
+    the size of the whole record.
+  */
+  static pax-path_ records/ByteArray -> string?:
+    KEY ::= "path=".to-byte-array
+    result/string? := null
+    while records.size > 0:
+      space := records.index-of ' '
+      if space <= 0: throw "INVALID_TAR"
+      length := int.parse records[..space] --if-error=: throw "INVALID_TAR"
+      if not space + 1 < length <= records.size: throw "INVALID_TAR"
+      record := records[space + 1..length - 1]
+      if record.size >= KEY.size and record[..KEY.size] == KEY:
+        result = record[KEY.size..].to-string
+      records = records[length..]
+    return result
 
 /**
 Creates a tar archive from a file or directory on disk.
@@ -408,7 +465,7 @@ extract --reader/io.Reader --directory/string -> none:
     name := header.name
     // Security: skip entries with absolute paths or path traversal.
     if name.starts-with "/": continue.do
-    if name.contains "..": continue.do
+    if ((name.replace --all "\\" "/").split "/").contains "..": continue.do
     target := "$directory/$name"
     if header.type == TYPE-DIRECTORY:
       host-directory.mkdir --recursive target header.permissions

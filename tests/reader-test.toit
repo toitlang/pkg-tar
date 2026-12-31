@@ -15,6 +15,7 @@ main:
   test-long-name
   test-properties
   test-size-nul-terminator
+  test-long-link-target
 
 /**
 Helper that writes a tar archive to a buffer and returns the bytes.
@@ -160,3 +161,21 @@ test-size-nul-terminator:
     expect-equals 7 header.size
     expect-equals "content" content.to-string
   expect-equals 1 count
+
+/**
+GNU tar writes the target of a link as separate entry if it has more than 100 bytes.
+*/
+test-long-link-target:
+  long-name := "x" * 150
+  // The order of the two entries is not specified.
+  2.repeat: | i/int |
+    bytes := write-tar: |tw/tar.Writer|
+      if i == 0: tw.add "././@LongLink" ("y" * 150) --type='K'
+      tw.add "././@LongLink" long-name --type='L'
+      if i == 1: tw.add "././@LongLink" ("y" * 150) --type='K'
+      tw.add "x" "" --type=tar.TYPE-SYMBOLIC-LINK
+
+    names := []
+    (tar.Reader (io.Reader bytes)).do: |header/tar.Header _|
+      names.add header.name
+    expect-list-equals [long-name] names
